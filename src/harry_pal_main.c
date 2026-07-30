@@ -1467,7 +1467,7 @@ int32_t Open_Device(PlatformAudioDevices *har_device) {
 
     get_buffer_size(stream_handler, &(pPvtData->stream_attr));
 
-    HAR_PAL_DBG(LOG_TAG, "outBufSize %d outBufCount %d\n",
+    HAR_PAL_INFO(LOG_TAG, "outBufSize %d outBufCount %d\n",
                   stream_handler->outBufCfg.buf_size , stream_handler->outBufCfg.buf_count);
 
     if(!get_agm_status()) {

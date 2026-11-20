@@ -23,6 +23,7 @@ static pal_stream_element_t welcome_handler;
 static pal_stream_element_t no_asil_handler;
 static pal_stream_element_t road_adas_handler;
 static pal_stream_element_t asil_handler;
+static pal_stream_element_t capture_handler;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatformAudioDevices platform_audio_devices_list[MAX_DEVICES];
@@ -1812,6 +1813,238 @@ int32_t StopAndCloseUsecase(PlatformAudioDevices *har_device)
 
     HAR_PAL_DBG(LOG_TAG,"%s.Exit",__func__);
     place_markers("kpi_value close_device exit");
+    return status;
+}
+
+/*Opens the MIC_LAGVM2 capture device (BUS04_CAPTURE_LAGVM2).
+ *Uses PAL_STREAM_CAPTURE_BUS with PAL_DEVICE_IN_HANDSET_MIC.
+ */
+int32_t Open_Capture_Device(PlatformAudioDevices *har_device)
+{
+    int ret = -EINVAL;
+    int isLocked = 0;
+    int32_t err = 0;
+    uint32_t no_of_devices = 1;
+
+    pvt_data_t *pPvtData = calloc(1, sizeof(pvt_data_t));
+    if (pPvtData == NULL) {
+        HAR_PAL_ERR(LOG_TAG, "Memory Allocation Failed");
+        return -ENOMEM;
+    }
+
+    if (har_device == NULL) {
+        HAR_PAL_ERR(LOG_TAG, "%s: har_device is NULL", __func__);
+        goto cap_exit;
+    }
+
+    ret = pthread_mutex_lock(&lock);
+    if (ret != 0) {
+        HAR_PAL_ERR(LOG_TAG, "%s pthread_mutex_lock failed", __func__);
+        goto cap_exit;
+    }
+    isLocked = 1;
+
+    if (pal_init_status == 0) {
+        ret = set_agm_status(0);
+        if (ret)
+            HAR_PAL_ERR(LOG_TAG, "set_agm_status failed ret = %d", ret);
+        ret = wait_for_snd_card_to_online();
+        if (ret) {
+            HAR_PAL_ERR(LOG_TAG, "No SND card online");
+            pthread_mutex_unlock(&lock);
+            free(pPvtData);
+            return ret;
+        }
+        auto_audio_ar_ext_wait_agm();
+        err = pal_init();
+        if (err) {
+            HAR_PAL_ERR(LOG_TAG, "pal_init failed");
+            goto cap_exit;
+        }
+        pal_init_status++;
+    }
+
+    pPvtData->pDeviceName = PCM_DEVICE_NAME_DEFAULT;
+    pPvtData->cardId = DEFAULT_CARD_ID;
+    pPvtData->audioRate    = HAR_AUDIO_RATE_48KHZ;
+    pPvtData->audioBitDepth = HAR_AUDIO_BIT_DEPTH_16BIT;
+    pPvtData->audioChannels = HAR_AUDIO_CHANNELS_1;
+
+    if (har_device->sample_rate >= HAR_AUDIO_RATE_8KHZ &&
+            har_device->sample_rate <= HAR_AUDIO_RATE_192KHZ)
+        pPvtData->audioRate = har_device->sample_rate;
+
+    if (har_device->format >= HAR_AUDIO_BIT_DEPTH_8BIT &&
+            har_device->format <= HAR_AUDIO_BIT_DEPTH_64BIT)
+        pPvtData->audioBitDepth = har_device->format;
+
+    if (har_device->channels >= HAR_AUDIO_CHANNELS_1 &&
+            har_device->channels <= HAR_AUDIO_CHANNELS_32)
+        pPvtData->audioChannels = har_device->channels;
+
+    pal_audio_fmt_t aud_fmt_id;
+    switch (pPvtData->audioBitDepth) {
+        case HAR_AUDIO_BIT_DEPTH_8BIT:
+            aud_fmt_id = PAL_AUDIO_FMT_PCM_S8;
+            pPvtData->stream_attr.out_media_config.bit_width = 8;
+            break;
+        case HAR_AUDIO_BIT_DEPTH_24BIT:
+            aud_fmt_id = PAL_AUDIO_FMT_PCM_S24_LE;
+            pPvtData->stream_attr.out_media_config.bit_width = 24;
+            break;
+        case HAR_AUDIO_BIT_DEPTH_32BIT:
+            aud_fmt_id = PAL_AUDIO_FMT_PCM_S32_LE;
+            pPvtData->stream_attr.out_media_config.bit_width = 32;
+            break;
+        default:
+            aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
+            pPvtData->stream_attr.out_media_config.bit_width = 16;
+            break;
+    }
+
+    memset(&pPvtData->stream_attr, 0, sizeof(pPvtData->stream_attr));
+    pPvtData->stream_attr.type      = PAL_STREAM_CAPTURE_BUS;
+    pPvtData->stream_attr.direction = PAL_AUDIO_INPUT;
+    pPvtData->stream_attr.bus_addr  = "BUS04_CAPTURE_LAGVM2";
+    pPvtData->stream_attr.out_media_config.ch_info.channels = pPvtData->audioChannels;
+    pPvtData->stream_attr.out_media_config.sample_rate      = pPvtData->audioRate;
+    pPvtData->stream_attr.out_media_config.bit_width        = (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_8BIT)   ? 8 :
+                                                               (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_24BIT)  ? 24 :
+                                                               (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_32BIT)  ? 32 : 16;
+    pPvtData->stream_attr.out_media_config.aud_fmt_id       = aud_fmt_id;
+    channel_map(pPvtData->stream_attr.out_media_config.ch_info.ch_map, pPvtData->audioChannels);
+
+    memset(&pPvtData->devices, 0, sizeof(pPvtData->devices));
+    pPvtData->devices.id = PAL_DEVICE_IN_HANDSET_MIC;
+    pPvtData->devices.config.ch_info.channels = pPvtData->audioChannels;
+    pPvtData->devices.config.sample_rate      = pPvtData->audioRate;
+    pPvtData->devices.config.aud_fmt_id       = aud_fmt_id;
+    channel_map(pPvtData->devices.config.ch_info.ch_map, pPvtData->audioChannels);
+
+    HAR_PAL_INFO(LOG_TAG, "%s: opening capture stream sr=%u ch=%u fmt=%u",
+                 __func__, pPvtData->audioRate, pPvtData->audioChannels, pPvtData->audioBitDepth);
+
+    err = pal_stream_open(&pPvtData->stream_attr, no_of_devices, &pPvtData->devices,
+                          0, NULL, NULL, 0, &capture_handler.pal_stream_handle);
+    if (err) {
+        HAR_PAL_ERR(LOG_TAG, "%s: pal_stream_open failed %d", __func__, err);
+        goto cap_exit;
+    }
+
+    capture_handler.outBufCfg.buf_count = LL_Period_Count;
+    capture_handler.outBufCfg.buf_size  = Low_Latency_Period_Size *
+                                          (pPvtData->audioBitDepth / 8) *
+                                          pPvtData->audioChannels;
+
+    ret = pal_stream_set_buffer_size(capture_handler.pal_stream_handle,
+                                     &capture_handler.outBufCfg, NULL);
+    if (ret)
+        HAR_PAL_ERR(LOG_TAG, "%s: pal_stream_set_buffer_size failed %d", __func__, ret);
+
+    ret = pal_stream_start(capture_handler.pal_stream_handle);
+    if (ret) {
+        HAR_PAL_ERR(LOG_TAG, "%s: pal_stream_start failed %d", __func__, ret);
+        err = ret;
+        goto cap_exit;
+    }
+
+    ret = pthread_mutex_unlock(&lock);
+    if (ret != 0)
+        HAR_PAL_ERR(LOG_TAG, "%s pthread_mutex_unlock failed", __func__);
+    isLocked = 0;
+
+    free(pPvtData);
+    pPvtData = NULL;
+    HAR_PAL_INFO(LOG_TAG, "%s: capture stream started", __func__);
+    return 0;
+
+cap_exit:
+    free(pPvtData);
+    pPvtData = NULL;
+    if (isLocked)
+        pthread_mutex_unlock(&lock);
+    return err;
+}
+
+/*Returns the per-read buffer size for capture using actual channels and format.*/
+uint32_t capture_buffer_size_bytes(PlatformAudioDevices *har_device)
+{
+    if (!har_device) {
+        HAR_PAL_ERR(LOG_TAG, "%s: har_device is NULL", __func__);
+        return 0;
+    }
+
+    uint32_t channels        = (har_device->channels >= HAR_AUDIO_CHANNELS_1 &&
+                                 har_device->channels <= HAR_AUDIO_CHANNELS_32)
+                                ? har_device->channels : 1;
+    uint32_t bytes_per_sample = (har_device->format >= HAR_AUDIO_BIT_DEPTH_8BIT &&
+                                  har_device->format <= HAR_AUDIO_BIT_DEPTH_64BIT)
+                                 ? (har_device->format / 8) : 2;
+
+    uint32_t buf_size = capture_handler.outBufCfg.buf_size * capture_handler.outBufCfg.buf_count;
+    if (buf_size == 0)
+        buf_size = Low_Latency_Period_Size * bytes_per_sample * channels * LL_Period_Count;
+
+    HAR_PAL_VERBOSE(LOG_TAG, "%s: buf_size=%u ch=%u bps=%u",
+                    __func__, buf_size, channels, bytes_per_sample);
+    return buf_size;
+}
+
+/*Reads bytes from the capture stream.*/
+ssize_t try_read_bytes(PlatformAudioDevices *har_device, void *buffer, int bytes)
+{
+    (void)har_device;
+    ssize_t ret = 0;
+    struct pal_buffer palBuffer;
+
+    if (!capture_handler.pal_stream_handle) {
+        HAR_PAL_ERR(LOG_TAG, "%s: capture stream not open", __func__);
+        return -EINVAL;
+    }
+
+    memset(&palBuffer, 0, sizeof(palBuffer));
+    palBuffer.buffer = (uint8_t *)buffer;
+    palBuffer.size   = (size_t)bytes;
+    palBuffer.offset = 0;
+
+    ret = pal_stream_read(capture_handler.pal_stream_handle, &palBuffer);
+    HAR_PAL_VERBOSE(LOG_TAG, "%s: bytes read=%zd", __func__, ret);
+    return ret;
+}
+
+/*Stops and closes the capture stream.*/
+int32_t StopAndCloseCapture(PlatformAudioDevices *har_device)
+{
+    (void)har_device;
+    int32_t status = 0;
+    int ret = 0;
+
+    if (!capture_handler.pal_stream_handle) {
+        HAR_PAL_ERR(LOG_TAG, "%s: no open capture stream", __func__);
+        return -1;
+    }
+
+    ret = pthread_mutex_lock(&lock);
+    if (ret != 0) {
+        HAR_PAL_ERR(LOG_TAG, "%s: pthread_mutex_lock failed", __func__);
+        return ret;
+    }
+
+    status = pal_stream_stop(capture_handler.pal_stream_handle);
+    if (status)
+        HAR_PAL_ERR(LOG_TAG, "%s: pal_stream_stop failed %d", __func__, status);
+
+    status = pal_stream_close(capture_handler.pal_stream_handle);
+    if (status)
+        HAR_PAL_ERR(LOG_TAG, "%s: pal_stream_close failed %d", __func__, status);
+
+    capture_handler.pal_stream_handle = NULL;
+
+    ret = pthread_mutex_unlock(&lock);
+    if (ret != 0)
+        HAR_PAL_ERR(LOG_TAG, "%s: pthread_mutex_unlock failed", __func__);
+
+    HAR_PAL_INFO(LOG_TAG, "%s: capture closed", __func__);
     return status;
 }
 

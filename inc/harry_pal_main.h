@@ -48,7 +48,7 @@
 #endif
 
 #define MAX_ADDRESS_LEN 100
-#define MAX_DEVICES 4
+#define MAX_DEVICES 5
 #define AWX_VOLUME             0x11112501
 #define AWX_SPATIALIZATION     0x11112505
 #define AWX_CYBER_MASTER_MUTE  0x11112526
@@ -220,6 +220,10 @@ typedef enum {
     HAR_PAL_DEVICE_OUT_MAX = 8,
 } har_pal_out_device_id_t;
 
+typedef enum {
+    HAR_PAL_DEVICE_IN_MIC = 101,
+} har_pal_in_device_id_t;
+
 typedef struct {
     int32_t device_id;
     char AudioDeviceId[MAX_ADDRESS_LEN];
@@ -351,6 +355,10 @@ int32_t set_volume(PlatformAudioDevices *har_device, float volume);
 float get_volume(PlatformAudioDevices *har_device);
 uint32_t set_spatialization(PlatformAudioDevices *har_device, Spatialization value);
 uint32_t set_custom_parameter(const char *id, VehicleDataType vehicledatatype);
+int32_t Open_Capture_Device(PlatformAudioDevices *har_device);
+ssize_t try_read_bytes(PlatformAudioDevices *har_device, void *buffer, int bytes);
+int32_t StopAndCloseCapture(PlatformAudioDevices *har_device);
+uint32_t capture_buffer_size_bytes(PlatformAudioDevices *har_device);
 
 static inline int get_agm_status(void) { return 0; }
 static inline int set_agm_status(int status) { (void)status; return 0; }

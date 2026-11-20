@@ -39,9 +39,12 @@
 #include <string.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <time.h>
 #include <expat.h>
 #include "inc/harry_pal_main.h"
 #include "inc/harry_pal_common.h"
+
+#define MAX_PLAYBACK_DEVICES 4
 
 static int streamClose = 0;
 
@@ -150,6 +153,102 @@ void sample_write(PlatformAudioDevices *platform_device,FILE *file, long data_po
     free(buffer);
     place_markers("kpi_value HarPalTest done playing");
     fprintf(stdout, "Done Playing.\n");
+}
+
+/*Records audio from MIC_LAGVM2 and writes a timestamped WAV file.
+ *The WAV header reflects the actual sample_rate, channels, and format
+ *from mic_dev; dur is the capture duration in seconds.
+ */
+void sample_capture(PlatformAudioDevices *mic_dev, int dur)
+{
+    char filename[256];
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    strftime(filename, sizeof(filename),
+             "/data/vendor/mic_lagvm2_capture_%Y%m%d_%H%M%S.wav", t);
+
+    FILE *f = fopen(filename, "wb");
+    if (!f) {
+        fprintf(stderr, "sample_capture: failed to create %s\n", filename);
+        return;
+    }
+
+    uint32_t sample_rate      = mic_dev->sample_rate;
+    uint16_t channels         = (uint16_t)mic_dev->channels;
+    uint16_t bits_per_sample  = (uint16_t)mic_dev->format;
+    uint32_t bytes_per_sample = bits_per_sample / 8;
+    uint32_t total_bytes      = sample_rate * channels * bytes_per_sample * (uint32_t)dur;
+
+    /* RIFF/WAVE header — sizes filled after recording */
+    uint32_t zero = 0;
+    uint32_t riff_id  = ID_RIFF;
+    uint32_t wave_id  = ID_WAVE;
+    uint32_t fmt_id   = ID_FMT;
+    uint32_t data_id  = ID_DATA;
+    uint32_t fmt_sz   = 16;
+    uint16_t pcm_fmt  = 1; /* PCM */
+    uint32_t byte_rate    = sample_rate * channels * bytes_per_sample;
+    uint16_t block_align  = (uint16_t)(channels * bytes_per_sample);
+
+    fwrite(&riff_id,       4, 1, f);
+    fwrite(&zero,          4, 1, f); /* riff_sz placeholder — offset 4  */
+    fwrite(&wave_id,       4, 1, f);
+    fwrite(&fmt_id,        4, 1, f);
+    fwrite(&fmt_sz,        4, 1, f);
+    fwrite(&pcm_fmt,       2, 1, f);
+    fwrite(&channels,      2, 1, f);
+    fwrite(&sample_rate,   4, 1, f);
+    fwrite(&byte_rate,     4, 1, f);
+    fwrite(&block_align,   2, 1, f);
+    fwrite(&bits_per_sample, 2, 1, f);
+    fwrite(&data_id,       4, 1, f);
+    fwrite(&zero,          4, 1, f); /* data_sz placeholder — offset 40 */
+
+    uint32_t buf_size = capture_buffer_size_bytes(mic_dev);
+    if (buf_size == 0) {
+        fprintf(stderr, "sample_capture: invalid buffer size\n");
+        fclose(f);
+        return;
+    }
+    uint8_t *buffer = malloc(buf_size);
+    if (!buffer) {
+        fprintf(stderr, "sample_capture: failed to allocate %u bytes\n", buf_size);
+        fclose(f);
+        return;
+    }
+
+    fprintf(stdout, "Capturing %d s — sr=%u ch=%u bits=%u -> %s\n",
+            dur, sample_rate, channels, bits_per_sample, filename);
+    place_markers("kpi_value HarPalTest start capture");
+
+    signal(SIGINT, stream_close);
+
+    uint32_t bytes_captured = 0;
+    while (!streamClose && bytes_captured < total_bytes) {
+        uint32_t to_read = (bytes_captured + buf_size > total_bytes)
+                            ? total_bytes - bytes_captured : buf_size;
+        ssize_t got = try_read_bytes(mic_dev, buffer, (int)to_read);
+        if (got <= 0) {
+            fprintf(stderr, "sample_capture: read failed (%zd)\n", got);
+            break;
+        }
+        fwrite(buffer, (size_t)got, 1, f);
+        bytes_captured += (uint32_t)got;
+    }
+
+    free(buffer);
+
+    /* Update RIFF and data chunk sizes */
+    uint32_t data_sz = bytes_captured;
+    uint32_t riff_sz = 36 + data_sz;
+    fseek(f, 4,  SEEK_SET);
+    fwrite(&riff_sz, 4, 1, f);
+    fseek(f, 40, SEEK_SET);
+    fwrite(&data_sz, 4, 1, f);
+
+    fclose(f);
+    place_markers("kpi_value HarPalTest done capture");
+    fprintf(stdout, "Captured %u bytes to %s\n", bytes_captured, filename);
 }
 
 void *setParameter_multithread(void *args) {
@@ -266,11 +365,11 @@ void *playback_multithread(void *args) {
 
 int main(int argc, char *argv[])
 {
-    FILE *file;
+    FILE *file = NULL;
     struct riff_wave_header riff_wave_header;
     struct chunk_header chunk_header;
     struct chunk_fmt chunk_fmt;
-    char *filename;
+    char *filename = NULL;
     int more_chunks = 1;
     long data_pointer = 0;
     uint32_t data_chunk_size = 0;
@@ -287,106 +386,176 @@ int main(int argc, char *argv[])
     float getvol = -3100.0;
     Spatialization spt = Center;
 
+    /* Capture-specific overrides — applied to mic_dev before Open_Capture_Device */
+    uint32_t cap_sample_rate = 0;
+    uint32_t cap_format      = 0;
+    uint32_t cap_channels    = 0;
+    int      cap_dur         = 60;
+
     if (argc < 2) {
-        printf("Usage: %s file.wav [-v volume : -9000(min) to 0(max)] [-spt spatialization : FC, FL, FR, C, RC, RR, RL , R, L] \n", argv[0]);
+        printf("Usage: %s file.wav [-v volume] [-usecase s|w|r|g|j|t|m|a|c]\n"
+               "       %s -usecase c [-sr rate] [-ch ch] [-fmt bits] [-dur sec]\n",
+               argv[0], argv[0]);
         return 1;
     }
 
-    filename = argv[1];
-    if (filename == NULL) {
-        printf("Invalid filename");
-        return 1;
-    }
-    printf("filename: %s \n",filename);
-
-    file = fopen(filename, "rb");
-    if (!file) {
-        printf("Unable to open file '%s'\n", filename);
-        return 1;
-    }
-
-    place_markers("kpi_value HarPalTest started");
-
-    fread(&riff_wave_header, sizeof(riff_wave_header), 1, file);
-    if ((riff_wave_header.riff_id != ID_RIFF) ||
-        (riff_wave_header.wave_id != ID_WAVE)) {
-        printf("Error: '%s' is not a riff/wave file\n", filename);
-        fclose(file);
-        return 1;
-    }
-
-    do {
-        fread(&chunk_header, sizeof(chunk_header), 1, file);
-
-        switch (chunk_header.id) {
-            case ID_FMT:
-                fread(&chunk_fmt, sizeof(chunk_fmt), 1, file);
-                /* If the format header is larger, skip the rest */
-                if (chunk_header.sz > sizeof(chunk_fmt))
-                    fseek(file, chunk_header.sz - sizeof(chunk_fmt), SEEK_CUR);
-                break;
-            case ID_DATA:
-                /* Stop looking for chunks */
-                more_chunks = 0;
-                data_pointer = ftell(file);
-                data_chunk_size = chunk_header.sz;
-                if (data_chunk_size <= 0){
-                    fprintf(stdout,"Error: Data Size is Zero\n");
-                    fclose(file);
-                }
-
-                break;
-            default:
-                /* Unknown chunk, skip bytes */
-                fseek(file, chunk_header.sz, SEEK_CUR);
+    /* Pre-scan to determine usecase before requiring a WAV file */
+    for (int i = 1; i < argc - 1; i++) {
+        if (strcmp(argv[i], "-usecase") == 0) {
+            usecase = argv[i + 1];
+            break;
         }
-    } while (more_chunks);
+    }
+
+    bool is_capture = (usecase[0] == 'c');
+
+    if (!is_capture) {
+        filename = argv[1];
+        if (filename == NULL) {
+            printf("Invalid filename");
+            return 1;
+        }
+        printf("filename: %s \n",filename);
+
+        file = fopen(filename, "rb");
+        if (!file) {
+            printf("Unable to open file '%s'\n", filename);
+            return 1;
+        }
+
+        place_markers("kpi_value HarPalTest started");
+
+        fread(&riff_wave_header, sizeof(riff_wave_header), 1, file);
+        if ((riff_wave_header.riff_id != ID_RIFF) ||
+            (riff_wave_header.wave_id != ID_WAVE)) {
+            printf("Error: '%s' is not a riff/wave file\n", filename);
+            fclose(file);
+            return 1;
+        }
+
+        do {
+            fread(&chunk_header, sizeof(chunk_header), 1, file);
+
+            switch (chunk_header.id) {
+                case ID_FMT:
+                    fread(&chunk_fmt, sizeof(chunk_fmt), 1, file);
+                    /* If the format header is larger, skip the rest */
+                    if (chunk_header.sz > sizeof(chunk_fmt))
+                        fseek(file, chunk_header.sz - sizeof(chunk_fmt), SEEK_CUR);
+                    break;
+                case ID_DATA:
+                    /* Stop looking for chunks */
+                    more_chunks = 0;
+                    data_pointer = ftell(file);
+                    data_chunk_size = chunk_header.sz;
+                    if (data_chunk_size <= 0){
+                        fprintf(stdout,"Error: Data Size is Zero\n");
+                        fclose(file);
+                    }
+
+                    break;
+                default:
+                    /* Unknown chunk, skip bytes */
+                    fseek(file, chunk_header.sz, SEEK_CUR);
+            }
+        } while (more_chunks);
+    }
 
      /* parse command line arguments */
-    argv += 2;
-    while (*argv) {
-        if (strcmp(*argv, "-v") == 0) {
-            argv++;
-            if (*argv)
-                vol = atof(*argv);
-        }else if (strcmp(*argv, "-usecase") == 0) {
-            argv++;
-            if (*argv)
-                usecase = *argv;
-        } else if (strcmp(*argv, "-spt") == 0) {
-            argv++;
-            if (*argv)
-                spt = stringToEnum(*argv);
-        } else if (strcmp(*argv, "-id") == 0) {
-            argv++;
-            if (*argv)
-                id = *argv;
-        } else if (strcmp(*argv, "-key") == 0) {
-            argv++;
-            if (*argv)
-                key = *argv;
-        } else if (strcmp(*argv, "-value") == 0) {
-            argv++;
-            if (*argv)
-               value = atoi(*argv);
-        }else if (strcmp(*argv, "-iter") == 0) {
-            argv++;
-            if (*argv)
-               iter = atoi(*argv);
-        } else if (strcmp(*argv, "-rvalue") == 0) {
-            argv++;
-            if (*argv)
-               bus_address = *argv;
-        } else if (strcmp(*argv, "-svalue") == 0) {
-            argv++;
-            if (*argv)
-               spkr_grp_avail = *argv;
+    char **args = argv + (is_capture ? 1 : 2);
+    while (*args) {
+        if (strcmp(*args, "-v") == 0) {
+            args++;
+            if (*args)
+                vol = atof(*args);
+        } else if (strcmp(*args, "-usecase") == 0) {
+            args++;
+            if (*args)
+                usecase = *args;
+        } else if (strcmp(*args, "-spt") == 0) {
+            args++;
+            if (*args)
+                spt = stringToEnum(*args);
+        } else if (strcmp(*args, "-id") == 0) {
+            args++;
+            if (*args)
+                id = *args;
+        } else if (strcmp(*args, "-key") == 0) {
+            args++;
+            if (*args)
+                key = *args;
+        } else if (strcmp(*args, "-value") == 0) {
+            args++;
+            if (*args)
+               value = atoi(*args);
+        } else if (strcmp(*args, "-iter") == 0) {
+            args++;
+            if (*args)
+               iter = atoi(*args);
+        } else if (strcmp(*args, "-rvalue") == 0) {
+            args++;
+            if (*args)
+               bus_address = *args;
+        } else if (strcmp(*args, "-svalue") == 0) {
+            args++;
+            if (*args)
+               spkr_grp_avail = *args;
+        } else if (strcmp(*args, "-sr") == 0) {
+            args++;
+            if (*args)
+                cap_sample_rate = (uint32_t)atoi(*args);
+        } else if (strcmp(*args, "-ch") == 0) {
+            args++;
+            if (*args)
+                cap_channels = (uint32_t)atoi(*args);
+        } else if (strcmp(*args, "-fmt") == 0) {
+            args++;
+            if (*args) {
+                if (strcmp(*args, "float") == 0)
+                    cap_format = 32;
+                else
+                    cap_format = (uint32_t)atoi(*args);
+            }
+        } else if (strcmp(*args, "-dur") == 0) {
+            args++;
+            if (*args)
+                cap_dur = atoi(*args);
         }
-        if (*argv)
-            argv++;
+        if (*args)
+            args++;
     }
 
+    /* ---- Capture usecase ---- */
+    if (is_capture) {
+        PlatformAudioDevices mic_dev = get_audio_device("MIC_LAGVM2");
+        if (mic_dev.device_id != HAR_PAL_DEVICE_IN_MIC) {
+            fprintf(stderr, "MIC_LAGVM2 not found in device_manager.xml\n");
+            return 1;
+        }
+        if (cap_sample_rate) mic_dev.sample_rate = cap_sample_rate;
+        if (cap_channels)    mic_dev.channels    = cap_channels;
+        if (cap_format)      mic_dev.format      = cap_format;
+
+        if (Open_Capture_Device(&mic_dev)) {
+            fprintf(stderr, "Open_Capture_Device failed\n");
+            return 1;
+        }
+
+        for (int i = 0; i < iter && !streamClose; i++) {
+            fprintf(stdout, "capture iteration=%d\n", i);
+            sample_capture(&mic_dev, cap_dur);
+        }
+
+        StopAndCloseCapture(&mic_dev);
+        return 0;
+    }
+
+    /* ---- Playback usecases ---- */
     PlatformAudioDevices welcome_dev = get_audio_device("WELCOME_SEQUENCE");
+
+    if (cap_sample_rate) welcome_dev.sample_rate = cap_sample_rate;
+    if (cap_format)      welcome_dev.format      = cap_format;
+    if (cap_channels)    welcome_dev.channels    = cap_channels;
 
     if (Open_Device(&welcome_dev)) {
         fprintf(stdout, "Open_Device failed for WELCOME_SEQUENCE\n");
@@ -434,6 +603,22 @@ int main(int argc, char *argv[])
     PlatformAudioDevices warn_dev = get_audio_device("WARN");
     PlatformAudioDevices swarn_dev = get_audio_device("SWARN");
     PlatformAudioDevices road_adas_dev = get_audio_device("ROAD-ADAS");
+
+    if (cap_sample_rate) {
+        warn_dev.sample_rate      = cap_sample_rate;
+        swarn_dev.sample_rate     = cap_sample_rate;
+        road_adas_dev.sample_rate = cap_sample_rate;
+    }
+    if (cap_format) {
+        warn_dev.format      = cap_format;
+        swarn_dev.format     = cap_format;
+        road_adas_dev.format = cap_format;
+    }
+    if (cap_channels) {
+        warn_dev.channels      = cap_channels;
+        swarn_dev.channels     = cap_channels;
+        road_adas_dev.channels = cap_channels;
+    }
 
     if (Open_Device(&warn_dev)) {
         fprintf(stdout, "Open_Device failed for WARN\n");
@@ -532,8 +717,8 @@ int main(int argc, char *argv[])
                 sample_write(&swarn_dev,file,data_pointer,iter,data_chunk_size);
                 break;
             case 'm' :
-                pthread_t threads[MAX_DEVICES];
-                PlaybackData pbData[MAX_DEVICES];
+                pthread_t threads[MAX_PLAYBACK_DEVICES];
+                PlaybackData pbData[MAX_PLAYBACK_DEVICES];
                 VehicleDataType vehicledatatype1,vehicledatatype2,vehicledatatype3;
 
                 strlcpy(pbData[0].AudioDeviceId,"WELCOME_SEQUENCE",MAX_ADDRESS_LEN);
@@ -568,11 +753,11 @@ int main(int argc, char *argv[])
                 pbData[2].vehicle_id = "AUDIO_PARAM_ID_WS";
                 pbData[3].vehicle_id = "AUDIO_PARAM_ID_MUTE";
 
-                for(int i = 0; i < MAX_DEVICES; i++){
+                for(int i = 0; i < MAX_PLAYBACK_DEVICES; i++){
                     pbData[i].file = file;
                     pthread_create(&threads[i],NULL,playback_multithread,&pbData[i]);
                 }
-                for(int i = 0; i < MAX_DEVICES; i++){
+                for(int i = 0; i < MAX_PLAYBACK_DEVICES; i++){
                     pthread_join(threads[i],NULL);
                 }
                 fclose(file);
@@ -605,6 +790,7 @@ close:
     StopAndCloseUsecase(&warn_dev);
     StopAndCloseUsecase(&swarn_dev);
     streamClose = 1;
-    fclose(file);
+    if (file)
+        fclose(file);
     return status;
 }

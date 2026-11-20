@@ -41,4 +41,11 @@
         <Volume>-3100</Volume>
         <pcm_config sample_rate="48000" format="16" channel="1" period_size="960" period_count="4"/>
     </device>
+    <device AudioDeviceId = "MIC_LAGVM2">
+        <name>HAR_PAL_DEVICE_IN_MIC</name>
+        <id>101</id>
+        <Bus_Address>BUS04_CAPTURE_LAGVM2</Bus_Address>
+        <Volume>0</Volume>
+        <pcm_config sample_rate="48000" format="16" channel="1" period_size="960" period_count="4"/>
+    </device>
 </devices>

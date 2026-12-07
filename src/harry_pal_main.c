@@ -27,6 +27,24 @@ static pal_stream_element_t capture_handler;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static PlatformAudioDevices platform_audio_devices_list[MAX_DEVICES];
+
+static bool all_streams_closed(void)
+{
+    return !welcome_handler.pal_stream_handle &&
+           !no_asil_handler.pal_stream_handle &&
+           !road_adas_handler.pal_stream_handle &&
+           !asil_handler.pal_stream_handle &&
+           !capture_handler.pal_stream_handle;
+}
+
+static void pal_deinit_if_no_streams(void)
+{
+    if (pal_init_status > 0 && all_streams_closed()) {
+        pal_deinit();
+        pal_init_status = 0;
+        HAR_PAL_INFO(LOG_TAG, "pal_deinit called — all streams closed");
+    }
+}
 __thread static uint64_t previous_buf_time = 0;
 
 uint8_t stream_started = 0;
@@ -1409,31 +1427,38 @@ int32_t Open_Device(PlatformAudioDevices *har_device) {
     pPvtData->stream_attr.out_media_config.sample_rate = pPvtData->audioRate;
     channel_map(pPvtData->stream_attr.out_media_config.ch_info.ch_map,
                 pPvtData->audioChannels);
-    pPvtData->stream_attr.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_PCM;
-    pPvtData->stream_attr.ch_mask = 0x3;
     pPvtData->stream_attr.format = 0x1;
 
     switch (pPvtData->audioBitDepth) {
+        case HAR_AUDIO_BIT_DEPTH_8BIT:
+            pPvtData->stream_attr.out_media_config.bit_width = 8;
+            pPvtData->stream_attr.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S8;
+            break;
         case HAR_AUDIO_BIT_DEPTH_16BIT:
             pPvtData->stream_attr.out_media_config.bit_width = 16;
+            pPvtData->stream_attr.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_PCM;
+            break;
+        case HAR_AUDIO_BIT_DEPTH_24BIT:
+            pPvtData->stream_attr.out_media_config.bit_width = 24;
+            pPvtData->stream_attr.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S24_LE;
             break;
         case HAR_AUDIO_BIT_DEPTH_32BIT:
             pPvtData->stream_attr.out_media_config.bit_width = 32;
-            break;
-        case HAR_AUDIO_BIT_DEPTH_8BIT:
-            pPvtData->stream_attr.out_media_config.bit_width = 8;
+            pPvtData->stream_attr.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S32_LE;
             break;
         default:
             pPvtData->stream_attr.out_media_config.bit_width = 16;
+            pPvtData->stream_attr.out_media_config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_PCM;
             break;
     }
+    pPvtData->stream_attr.ch_mask = (1 << pPvtData->audioChannels) - 1;
 
     // setting device attributes
     memset(&pPvtData->devices, 0, sizeof(pPvtData->devices));
     pPvtData->devices.id = pPvtData->deviceId;
     pPvtData->devices.config.ch_info.channels = pPvtData->audioChannels;
     pPvtData->devices.config.sample_rate = pPvtData->audioRate;
-    pPvtData->devices.config.aud_fmt_id = PAL_AUDIO_FMT_DEFAULT_PCM;
+    pPvtData->devices.config.aud_fmt_id = pPvtData->stream_attr.out_media_config.aud_fmt_id;
     channel_map(pPvtData->devices.config.ch_info.ch_map, pPvtData->audioChannels);
 
     HAR_PAL_INFO(LOG_TAG, "Calling pal_stream_open for device id =%d", har_device->device_id);
@@ -1813,6 +1838,7 @@ int32_t StopAndCloseUsecase(PlatformAudioDevices *har_device)
 
     HAR_PAL_DBG(LOG_TAG,"%s.Exit",__func__);
     place_markers("kpi_value close_device exit");
+    pal_deinit_if_no_streams();
     return status;
 }
 
@@ -1886,19 +1912,19 @@ int32_t Open_Capture_Device(PlatformAudioDevices *har_device)
     switch (pPvtData->audioBitDepth) {
         case HAR_AUDIO_BIT_DEPTH_8BIT:
             aud_fmt_id = PAL_AUDIO_FMT_PCM_S8;
-            pPvtData->stream_attr.out_media_config.bit_width = 8;
+            pPvtData->stream_attr.in_media_config.bit_width = 8;
             break;
         case HAR_AUDIO_BIT_DEPTH_24BIT:
             aud_fmt_id = PAL_AUDIO_FMT_PCM_S24_LE;
-            pPvtData->stream_attr.out_media_config.bit_width = 24;
+            pPvtData->stream_attr.in_media_config.bit_width = 24;
             break;
         case HAR_AUDIO_BIT_DEPTH_32BIT:
             aud_fmt_id = PAL_AUDIO_FMT_PCM_S32_LE;
-            pPvtData->stream_attr.out_media_config.bit_width = 32;
+            pPvtData->stream_attr.in_media_config.bit_width = 32;
             break;
         default:
             aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
-            pPvtData->stream_attr.out_media_config.bit_width = 16;
+            pPvtData->stream_attr.in_media_config.bit_width = 16;
             break;
     }
 
@@ -1906,13 +1932,13 @@ int32_t Open_Capture_Device(PlatformAudioDevices *har_device)
     pPvtData->stream_attr.type      = PAL_STREAM_CAPTURE_BUS;
     pPvtData->stream_attr.direction = PAL_AUDIO_INPUT;
     pPvtData->stream_attr.bus_addr  = "BUS04_CAPTURE_LAGVM2";
-    pPvtData->stream_attr.out_media_config.ch_info.channels = pPvtData->audioChannels;
-    pPvtData->stream_attr.out_media_config.sample_rate      = pPvtData->audioRate;
-    pPvtData->stream_attr.out_media_config.bit_width        = (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_8BIT)   ? 8 :
-                                                               (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_24BIT)  ? 24 :
-                                                               (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_32BIT)  ? 32 : 16;
-    pPvtData->stream_attr.out_media_config.aud_fmt_id       = aud_fmt_id;
-    channel_map(pPvtData->stream_attr.out_media_config.ch_info.ch_map, pPvtData->audioChannels);
+    pPvtData->stream_attr.in_media_config.ch_info.channels = pPvtData->audioChannels;
+    pPvtData->stream_attr.in_media_config.sample_rate      = pPvtData->audioRate;
+    pPvtData->stream_attr.in_media_config.bit_width        = (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_8BIT)   ? 8 :
+                                                              (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_24BIT)  ? 24 :
+                                                              (pPvtData->audioBitDepth == HAR_AUDIO_BIT_DEPTH_32BIT)  ? 32 : 16;
+    pPvtData->stream_attr.in_media_config.aud_fmt_id       = aud_fmt_id;
+    channel_map(pPvtData->stream_attr.in_media_config.ch_info.ch_map, pPvtData->audioChannels);
 
     memset(&pPvtData->devices, 0, sizeof(pPvtData->devices));
     pPvtData->devices.id = PAL_DEVICE_IN_HANDSET_MIC;
@@ -1959,12 +1985,18 @@ int32_t Open_Capture_Device(PlatformAudioDevices *har_device)
     return 0;
 
 cap_exit:
+    if (capture_handler.pal_stream_handle) {
+        pal_stream_stop(capture_handler.pal_stream_handle);
+        pal_stream_close(capture_handler.pal_stream_handle);
+        capture_handler.pal_stream_handle = NULL;
+    }
     free(pPvtData);
     pPvtData = NULL;
     if (isLocked)
         pthread_mutex_unlock(&lock);
     return err;
 }
+
 
 /*Returns the per-read buffer size for capture using actual channels and format.*/
 uint32_t capture_buffer_size_bytes(PlatformAudioDevices *har_device)
@@ -2045,6 +2077,7 @@ int32_t StopAndCloseCapture(PlatformAudioDevices *har_device)
         HAR_PAL_ERR(LOG_TAG, "%s: pthread_mutex_unlock failed", __func__);
 
     HAR_PAL_INFO(LOG_TAG, "%s: capture closed", __func__);
+    pal_deinit_if_no_streams();
     return status;
 }
 
